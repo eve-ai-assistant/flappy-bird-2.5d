@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>FLAPPY BIRD 2.5D - Premium Edition</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body, html {
+            width: 100%; height: 100%;
+            background-color: #0b0c10;
+            overflow: hidden;
+            /* CRITICAL: Native gesture prevention for mobile */
+            touch-action: none; 
+            user-select: none;
+            -webkit-user-select: none;
+            -webkit-touch-callout: none;
+            font-family: 'Arial Black', Impact, sans-serif;
+        }
+        canvas {
+            display: block;
+            width: 100%; height: 100%;
+            outline: none;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="gameCanvas"></canvas>
+
+    <script>
+        "use strict";
+
+        // ==============================================================
+        // 1. ENGINE CONFIGURATION & PHYSICS CONSTANTS
+        // ==============================================================
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d', { alpha: false });
+
+        const GAME_HEIGHT = 900;
+        let GAME_WIDTH = 500;
+        let scale = 1;
+
+        const GRAVITY = 2800;             // px/s^2
+        const FLAP_STRENGTH = -850;       // px/s
+        const TERMINAL_VELOCITY = 1200;   // px/s
+        const SCROLL_SPEED = 350;         // px/s
+        const PIPE_WIDTH = 90;
+        const PIPE_GAP = 240;
+        const PIPE_INTERVAL = 1.6;        // seconds
+        const GROUND_HEIGHT = 150;
+
+        const STATE = { GET_READY: 0, PLAYING: 1, DYING: 2, GAME_OVER: 3 };
+        let currentState = STATE.GET_READY;
+
+        let bird, pipes, particles, score, bestScore;
+        let lastTime = 0, pipeTimer = 0, gameOverTime = 0, lastFlapTime = 0;
+        let skyTime = 0, shakeTime = 0;
+        let parallax = { city: 0, mid: 0, clouds: 0, ground: 0 };
+
+        // Procedural Asset Generation
+        const clouds = Array.from({length: 15}, () => ({
+            x: Math.random() * 3000, y: Math.random() * 350 + 50,
+            size: Math.random() * 40 + 20, speed: Math.random() * 10 + 5
+        }));
+
+        const farCity = [], midCity = [];
+        let cx = 0; while(cx < 6000) { let w = 50 + Math.random()*100, h = 150 + Math.random()*200; farCity.push({x: cx, w, h}); cx += w; }
+        let mx = 0; while(mx < 6000) { 
+            let w = 70 + Math.random()*120, h = 80 + Math.random()*150, wins = [];
+            for(let wx=15; wx<w-15; wx+=25) for(let wy=25; wy<h-15; wy+=30) if(Math.random()>0.5) wins.push({x:wx, y:wy});
+            midCity.push({x: mx, w, h, wins}); mx += w + Math.random()*40; 
+        }
+        
+        const dirtSpecks = Array.from({length: 100}, () => ({
+            x: Math.random() * 2000, y: Math.random() * (GROUND_HEIGHT - 35),
+            w: 3 + Math.random() * 6, h: 2 + Math.random() * 4
+        }));
+
+        // ==============================================================
+        // 2. SYNTHETIC WEB AUDIO ENGINE (Zero External Assets)
+        // ==============================================================
+        const AudioSys = {
+            ctx: null,
+            init() {
+                if (!this.ctx) this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+                if (this.ctx.state === 'suspended') this.ctx.resume();
+            },
+            play(type) {
+                if (!this.ctx || this.ctx.state !== 'running') return;
+                const t = this.ctx.currentTime;
+                const osc = this.ctx.createOscillator();
+                const gain = this.ctx.createGain();
+                osc.connect(gain); gain.connect(this.ctx.destination);
+                
+                if (type === 'flap') {
+                    osc.type = 'sine';
+                    osc.frequency.setValueAtTime(300, t); osc.frequency.exponentialRampToValueAtTime(600, t + 0.1);
+                    gain.gain.setValueAtTime(0.3, t); gain.gain.exponentialRampToValueAtTime(0.01, t + 0.1);
+                    osc.start(t); osc.stop(t + 0.1);
+                } else if (type === 'score') {
+                    osc.type = 'sine';
+                    osc.frequency.setValueAtTime(987.77, t); osc.frequency.setValueAtTime(1318.51, t + 0.1);
+                    gain.gain.setValueAtTime(0.2, t); gain.gain.setValueAtTime(0.2, t + 0.1); gain.gain.exponentialRampToValueAtTime(0.01, t + 0.3);
+                    osc.start(t); osc.stop(t + 0.3);
+                } else if (type === 'hit') {
+                    osc.type = 'square';
+                    osc.frequency.setValueAtTime(150, t); osc.frequency.exponentialRampToValueAtTime(40, t + 0.2);
+                    gain.gain.setValueAtTime(0.4, t); gain.gain.exponentialRampToValueAtTime(0.01, t + 0.2);
+                    osc.start(t); osc.stop(t + 0.2);
+                }
+            }
+        };
+
+        // ==============================================================
+        // 3. PARTICLE KINEMATICS SYSTEM
+        // ==============================================================
+        class Particle {
+            constructor(type, x, y) {
+                this.type = type; this.x = x; this.y = y;
+                if (type === 'flap') {
+                    this.vx = -150 - Math.random() * 100; this.vy = (Math.random() - 0.5) * 100;
+                    this.life = 0.2 + Math.random() * 0.3; this.maxLife = 0.5;
+                    this.size = 5 + Math.random() * 5; this.color = "rgba(255,255,255,0.6)"; this.g = 0;
+                } else if (type === 'score') {
+                    const ang = -Math.PI/2 + (Math.random() - 0.5) * Math.PI; // Fountain effect
+                    const s = Math.random() * 500 + 100;
+                    this.vx = Math.cos(ang) * s; this.vy = Math.sin(ang) * s;
+                    this.life = 0.8 + Math.random() * 0.4; this.maxLife = 1.2;
+                    this.size = 6 + Math.random() * 6;
+                    this.color = ["#FFD700", "#FFA500", "#FFFFFF", "#FF8C00"][Math.floor(Math.random()*4)];
+                    this.g = 800; this.rot = Math.random() * Math.PI*2;
+                } else if (type === 'death') {
+                    const ang = Math.random() * Math.PI*2; const s = Math.random() * 600 + 100;
+                    this.vx = Math.cos(ang) * s; this.vy = Math.sin(ang) * s;
+                    this.life = 0.5 + Math.random() * 0.6; this.maxLife = 1.1;
+                    this.size = 6 + Math.random() * 8;
+                    this.color = ["#ff0000", "#ff5500", "#ffaa00", "#555555"][Math.floor(Math.random()*4)];
+                    this.g = 1000;
+                } else if (type === 'dust') {
+                    this.vx = (Math.random() - 0.5) * 400; this.vy = -50 - Math.random() * 250;
+                    this.life = 0.3 + Math.random() * 0.4; this.maxLife = 0.7;
+                    this.size = 6 + Math.random() * 8; this.color = "rgba(200, 180, 150, 0.7)"; this.g = 600;
+                }
+            }
+            update(dt) {
+                this.x += this.vx * dt; this.y += this.vy * dt;
+                if (this.g) this.vy += this.g * dt;
+                this.life -= dt; if (this.rot !== undefined) this.rot += 10 * dt;
+            }
+            draw(ctx) {
+                const s = this.size * Math.max(0, this.life / this.maxLife); // Shrink over time
+                ctx.globalAlpha = Math.max(0, this.life / this.maxLife);
+                ctx.fillStyle = this.color;
+                if (this.type === 'score') {
+                    ctx.save(); ctx.translate(this.x, this.y); ctx.rotate(this.rot);
+                    ctx.fillRect(-s/2, -s/2, s, s); ctx.restore();
+                } else {
+                    ctx.beginPath(); ctx.arc(this.x, this.y, s, 0, Math.PI*2); ctx.fill();
+                }
+            }
+        }
+
+        function emit(type, x, y, count) { for(let i=0; i<count; i++) particles.push(new Particle(type, x, y)); }
+
+        // ==============================================================
+        // 4. CORE GAMEPLAY LOGIC & PHYSICS MATH
+        // ==============================================================
+        function resetGame() {
+            bird = { x: Math.max(150, Math.min(GAME_WIDTH * 0.3, 300)), y: GAME_HEIGHT * 0.4, r: 22, velocity: 0, rotation: 0 };
+            pipes = []; particles = []; score = 0; pipeTimer = PIPE_INTERVAL;
+            parallax = { city: 0, mid: 0, clouds: 0, ground: 0 };
+            currentState = STATE.GET_READY;
+            
+            try { bestScore = parseInt(localStorage.getItem('fb_premium_best')) || 0; } 
+            catch(e) { bestScore = 0; }
+        }
+
+        function die() {
+            if (currentState === STATE.DYING || currentState === STATE.GAME_OVER) return;
+            currentState = STATE.DYING; AudioSys.play('hit'); shakeTime = 0.3;
+            emit('death', bird.x, bird.y, 50); bird.velocity = -300; // Death bounce
+            
+            if (score > bestScore) {
+                bestScore = score;
+                try { localStorage.setItem('fb_premium_best', bestScore); } catch(e) {}
+            }
+        }
+
+        // Exact Circle-to-AABB Collision
+        function circleRect(cx, cy, r, rx, ry, rw, rh) {
+            let tx = cx < rx ? rx : (cx > rx + rw ? rx + rw : cx);
+            let ty = cy < ry ? ry : (cy > ry + rh ? ry + rh : cy);
+            let dx = cx - tx, dy = cy - ty;
+            return (dx*dx + dy*dy) <= (r*r);
+        }
+
+        function update(dt) {
+            skyTime += dt;
+            if (shakeTime > 0) shakeTime -= dt;
+
+            for (let i = particles.length - 1; i >= 0; i--) {
+                particles[i].update(dt);
+                if (particles[i].life <= 0) particles.splice(i, 1);
+            }
+
+            if (currentState === STATE.GET_READY) {
+                bird.y = GAME_HEIGHT * 0.4 + Math.sin(skyTime * 5) * 15;
+                parallax.ground += SCROLL_SPEED * dt;
+                parallax.city += SCROLL_SPEED * 0.1 * dt;
+                parallax.mid += SCROLL_SPEED * 0.3 * dt;
+            } 
+            else if (currentState === STATE.PLAYING) {
+                parallax.ground += SCROLL_SPEED * dt;
+                parallax.city += SCROLL_SPEED * 0.1 * dt;
+                parallax.mid += SCROLL_SPEED * 0.3 * dt;
+
+                bird.velocity += GRAVITY * dt;
+                if (bird.velocity > TERMINAL_VELOCITY) bird.velocity = TERMINAL_VELOCITY;
+                bird.y += bird.velocity * dt;
+
+                // Smooth dynamic pitch rotation
+                let targetRot = Math.min(Math.PI / 2, Math.max(-Math.PI / 6, (bird.velocity + 200) * 0.002));
+                bird.rotation += (targetRot - bird.rotation) * 15 * dt;
+
+                if (bird.y + bird.r > GAME_HEIGHT - GROUND_HEIGHT) { bird.y = GAME_HEIGHT - GROUND_HEIGHT - bird.r; die(); }
+
+                pipeTimer += dt;
+                if (pipeTimer > PIPE_INTERVAL) {
+                    pipeTimer = 0;
+                    pipes.push({ x: GAME_WIDTH + 50, topH: 100 + Math.random() * (GAME_HEIGHT - GROUND_HEIGHT - 200 - PIPE_GAP), passed: false });
+                }
+
+                for (let i = pipes.length - 1; i >= 0; i--) {
+                    let p = pipes[i]; p.x -= SCROLL_SPEED * dt;
+
+                    let botY = p.topH + PIPE_GAP;
+                    let botH = GAME_HEIGHT - GROUND_HEIGHT - botY;
+                    let hitR = bird.r * 0.75; // Forgiving strict hitbox
+
+                    // Collision bounds (ceiling is intentionally open)
+                    if (circleRect(bird.x, bird.y, hitR, p.x, -1000, PIPE_WIDTH, p.topH + 1000) ||
+                        circleRect(bird.x, bird.y, hitR, p.x, botY, PIPE_WIDTH, botH)) { die(); }
+
+                    if (!p.passed && p.x + PIPE_WIDTH < bird.x) {
+                        p.passed = true; score++; AudioSys.play('score'); emit('score', bird.x, bird.y, 40);
+                    }
+                    if (p.x + PIPE_WIDTH < -100) pipes.splice(i, 1);
+                }
+            }
+            else if (currentState === STATE.DYING) {
+                bird.velocity += GRAVITY * dt; bird.y += bird.velocity * dt;
+                bird.rotation = Math.min(Math.PI / 2, bird.rotation + 8 * dt);
+
+                if (bird.y + bird.r > GAME_HEIGHT - GROUND_HEIGHT) {
+                    bird.y = GAME_HEIGHT - GROUND_HEIGHT - bird.r;
+                    currentState = STATE.GAME_OVER; gameOverTime = performance.now();
+                    AudioSys.play('hit'); emit('dust', bird.x, GAME_HEIGHT - GROUND_HEIGHT, 40);
+                }
+            }
+        }
+
+        // ==============================================================
+        // 5. RENDER PIPELINE & 2.5D SHADERS
+        // ==============================================================
+        function drawText(ctx, text, x, y, size, color, strokeW) {
+            ctx.font = `900 ${size}px 'Arial Black', Impact, sans-serif`;
+            ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.lineJoin = "round";
+            
+            if (strokeW > 0) { ctx.strokeStyle = "#000"; ctx.lineWidth = strokeW; ctx.strokeText(text, x, y); }
+            
+            let grad = ctx.createLinearGradient(0, y - size/2, 0, y + size/2);
+            grad.addColorStop(0, "white"); grad.addColorStop(0.5, color);
+            grad.addColorStop(1, color === "#ffffff" ? "#cccccc" : color);
+            ctx.fillStyle = grad; ctx.fillText(text, x, y);
+        }
+
+        function drawGlassPanel(ctx, x, y, w, h) {
+            ctx.save();
+            ctx.shadowColor = "rgba(0,0,0,0.5)"; ctx.shadowBlur = 20; ctx.shadowOffsetY = 10;
+            ctx.beginPath(); if(ctx.roundRect) ctx.roundRect(x, y, w, h, 24); else ctx.rect(x, y, w, h);
+            
+            let fillGrad = ctx.createLinearGradient(x, y, x, y + h);
+            fillGrad.addColorStop(0, "rgba(255, 255, 255, 0.2)"); fillGrad.addColorStop(1, "rgba(255, 255, 255, 0.05)");
+            ctx.fillStyle = fillGrad; ctx.fill();
+            
+            ctx.shadowColor = "transparent";
+            let strGrad = ctx.createLinearGradient(x, y, x, y + h);
+            strGrad.addColorStop(0, "rgba(255, 255, 255, 0.8)"); strGrad.addColorStop(1, "rgba(255, 255, 255, 0.2)");
+            ctx.strokeStyle = strGrad; ctx.lineWidth = 2; ctx.stroke(); ctx.restore();
+        }
+
+        function drawMedal(ctx, x, y, radius, sc) {
+            let color, glow, label;
+            if (sc >= 100) { color = "#e5e4e2"; glow = "#ffffff"; label = "PLATINUM"; }
+            else if (sc >= 50) { color = "#ffd700"; glow = "#ffaa00"; label = "GOLD"; }
+            else if (sc >= 25) { color = "#c0c0c0"; glow = "#ffffff"; label = "SILVER"; }
+            else if (sc >= 10) { color = "#cd7f32"; glow = "#ff9955"; label = "BRONZE"; }
+            else return; 
+            
+            ctx.save(); ctx.shadowColor = glow; ctx.shadowBlur = 20;
+            ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x, y, radius, 0, Math.PI*2); ctx.fill(); ctx.shadowBlur = 0;
+            
+            let grad = ctx.createLinearGradient(x - radius, y - radius, x + radius, y + radius);
+            grad.addColorStop(0, "rgba(255,255,255,0.9)"); grad.addColorStop(0.5, color); grad.addColorStop(1, "rgba(0,0,0,0.5)");
+            ctx.fillStyle = grad; ctx.beginPath(); ctx.arc(x, y, radius - 6, 0, Math.PI*2); ctx.fill();
+            ctx.strokeStyle = "rgba(255, 255, 255, 0.8)"; ctx.lineWidth = 2; ctx.stroke();
+            
+            ctx.fillStyle = "rgba(255, 255, 255, 0.8)"; ctx.beginPath();
+            ctx.ellipse(x - radius*0.3, y - radius*0.3, radius*0.4, radius*0.15, Math.PI/4, 0, Math.PI*2); ctx.fill();
+            drawText(ctx, label, x, y + radius + 22, 16, "#ffffff", 4); ctx.restore();
+        }
+
+        function render() {
+            let dpr = window.devicePixelRatio || 1;
+            ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, canvas.width, canvas.height); ctx.scale(dpr * scale, dpr * scale);
+            
+            if (shakeTime > 0) { let mag = (shakeTime / 0.3) * 15; ctx.translate((Math.random()-0.5)*mag, (Math.random()-0.5)*mag); }
+            
+            // Layer 1: Sky
+            let skyGrad = ctx.createLinearGradient(0, 0, 0, GAME_HEIGHT);
+            skyGrad.addColorStop(0, `hsl(195, 100%, ${55 + Math.sin(skyTime * 0.5)*5}%)`); 
+            skyGrad.addColorStop(1, `hsl(210, 100%, ${75 + Math.cos(skyTime * 0.5)*5}%)`);
+            ctx.fillStyle = skyGrad; ctx.fillRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
+
+            // Layer 2 & 3: Parallax City
+            const drawCity = (arr, color, shiftW, wrapW, yDrop) => {
+                ctx.fillStyle = color; let shift = shiftW % wrapW; ctx.save(); ctx.translate(-shift, 0);
+                for(let i=0; i<Math.ceil(GAME_WIDTH/wrapW) + 1; i++) {
+                    ctx.save(); ctx.translate(i * wrapW, 0);
+                    arr.forEach(b => {
+                        ctx.fillRect(b.x, GAME_HEIGHT - GROUND_HEIGHT - b.h - yDrop, b.w, b.h + 10 + yDrop);
+                        if(b.wins) { ctx.fillStyle = "rgba(255, 255, 150, 0.4)"; b.wins.forEach(w => ctx.fillRect(b.x + w.x, GAME_HEIGHT - GROUND_HEIGHT - b.h - yDrop + w.y, 12, 16)); ctx.fillStyle = color; }
+                    }); ctx.restore();
+                } ctx.restore();
+            };
+            drawCity(farCity, "#1e1430", parallax.city, 6000, 0);
+            drawCity(midCity, "#342054", parallax.mid, 6000, -20);
+
+            // Layer 4: Procedural Clouds
+            ctx.fillStyle = "rgba(255, 255, 255, 0.4)";
+            clouds.forEach(c => {
+                let currX = c.x - (parallax.city * 0.5 + skyTime * c.speed * 20);
+                currX = ((currX % 3500) + 3500) % 3500 - 200; 
+                if (currX < GAME_WIDTH + 150 && currX > -150) {
+                    ctx.beginPath(); ctx.arc(currX, c.y, c.size, 0, Math.PI*2);
+                    ctx.arc(currX + c.size*0.8, c.y - c.size*0.3, c.size*0.8, 0, Math.PI*2);
+                    ctx.arc(currX + c.size*1.5, c.y, c.size*0.9, 0, Math.PI*2); ctx.fill();
+                }
+            });
+
+            // 3D Pipes
+            pipes.forEach(p => {
+                let drawPipe3D = (x, y, w, h, isTop) => {
+                    let vY = isTop ? y - 1000 : y, vH = isTop ? h + 1000 : h;
+                    let grad = ctx.createLinearGradient(x, 0, x + w, 0);
+                    grad.addColorStop(0, "#4a9c2d"); grad.addColorStop(0.2, "#8de65e"); 
+                    grad.addColorStop(0.5, "#56b333"); grad.addColorStop(0.9, "#1d590d"); grad.addColorStop(1, "#113807"); 
+                    
+                    ctx.fillStyle = grad; ctx.fillRect(x, vY, w, vH);
+                    ctx.strokeStyle = "#113306"; ctx.lineWidth = 3; ctx.strokeRect(x, vY, w, vH);
+
+                    let capH = 40, capW = w + 16, capX = x - 8, capY = isTop ? y + h - capH : y;
+                    let capGrad = ctx.createLinearGradient(capX, 0, capX + capW, 0);
+                    capGrad.addColorStop(0, "#4a9c2d"); capGrad.addColorStop(0.2, "#8de65e");
+                    capGrad.addColorStop(0.5, "#56b333"); capGrad.addColorStop(0.9, "#1d590d"); capGrad.addColorStop(1, "#113807");
+
+                    ctx.fillStyle = capGrad; ctx.fillRect(capX, capY, capW, capH); ctx.strokeRect(capX, capY, capW, capH);
+                    ctx.fillStyle = "rgba(0,0,0,0.4)"; if (isTop) ctx.fillRect(x, capY - 12, w, 12); else ctx.fillRect(x, capY + capH, w, 12);
+                    ctx.fillStyle = "rgba(0,0,0,0.3)"; if (isTop) ctx.fillRect(x, y + h - capH - 8, w, 8); else ctx.fillRect(x, capY + capH, w, 8);
+                };
+                let botY = p.topH + PIPE_GAP, botH = GAME_HEIGHT - GROUND_HEIGHT - botY;
+                drawPipe3D(p.x, 0, PIPE_WIDTH, p.topH, true); drawPipe3D(p.x, botY, PIPE_WIDTH, botH, false);
+            });
+
+            // Ground Shadows from Pipes
+            ctx.fillStyle = "rgba(0,0,0,0.3)";
+            pipes.forEach(p => { if(p.x > -PIPE_WIDTH && p.x < GAME_WIDTH) { ctx.beginPath(); ctx.ellipse(p.x + PIPE_WIDTH/2, GAME_HEIGHT - GROUND_HEIGHT, PIPE_WIDTH/2 + 20, 15, 0, 0, Math.PI*2); ctx.fill(); }});
+
+            // Layer 5: Fast Ground Parallax
+            let gY = GAME_HEIGHT - GROUND_HEIGHT, gShift = parallax.ground % 60;
+            let dirtGrad = ctx.createLinearGradient(0, gY, 0, GAME_HEIGHT);
+            dirtGrad.addColorStop(0, "#5D4037"); dirtGrad.addColorStop(1, "#3E2723");
+            ctx.fillStyle = dirtGrad; ctx.fillRect(0, gY, GAME_WIDTH, GROUND_HEIGHT);
+            
+            ctx.fillStyle = "rgba(0,0,0,0.15)";
+            for(let ds of dirtSpecks) { let dx = (ds.x - parallax.ground) % GAME_WIDTH; if (dx < 0) dx += GAME_WIDTH; ctx.fillRect(dx, gY + 35 + ds.y, ds.w, ds.h); }
+            
+            ctx.fillStyle = "#689F38"; ctx.fillRect(0, gY, GAME_WIDTH, 25);
+            ctx.fillStyle = "#558B2F";
+            for (let x = -gShift - 60; x < GAME_WIDTH + 60; x += 60) {
+                ctx.beginPath(); ctx.moveTo(x, gY); ctx.lineTo(x + 30, gY); ctx.lineTo(x + 10, gY + 25); ctx.lineTo(x - 20, gY + 25); ctx.fill();
+            }
+            ctx.fillStyle = "#AED581"; ctx.fillRect(0, gY, GAME_WIDTH, 3);
+            ctx.fillStyle = "#33691E"; ctx.fillRect(0, gY + 25, GAME_WIDTH, 6);
+
+            // Particle System
+            particles.forEach(p => p.draw(ctx)); ctx.globalAlpha = 1.0;
+
+            // Render 2.5D Bird
+            ctx.save(); ctx.translate(bird.x, bird.y); ctx.rotate(bird.rotation);
+            if (currentState !== STATE.GAME_OVER) { ctx.shadowColor = "rgba(255, 230, 80, 0.8)"; ctx.shadowBlur = 20 + Math.sin(skyTime * 10) * 5; }
+
+            let bodyGrad = ctx.createRadialGradient(-bird.r*0.3, -bird.r*0.3, bird.r*0.1, 0, 0, bird.r);
+            bodyGrad.addColorStop(0, "#fff5a0"); bodyGrad.addColorStop(0.4, "#ffcc00"); bodyGrad.addColorStop(1, "#e66a00");
+            ctx.fillStyle = bodyGrad; ctx.beginPath(); ctx.arc(0, 0, bird.r, 0, Math.PI*2); ctx.fill(); ctx.shadowBlur = 0; 
+
+            // Beak
+            ctx.fillStyle = "#ff7700"; ctx.beginPath(); ctx.ellipse(bird.r, 2, 12, 6, 0, 0, Math.PI * 2); ctx.fill();
+            ctx.lineWidth = 1.5; ctx.strokeStyle = "#994400"; ctx.stroke();
+            ctx.beginPath(); ctx.ellipse(bird.r - 2, 6, 10, 4, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+
+            // Eye
+            ctx.fillStyle = "white"; ctx.beginPath(); ctx.ellipse(bird.r - 2, -6, 7, 9, 0, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+            ctx.fillStyle = "black"; ctx.beginPath(); ctx.arc(bird.r + 1, -6, 3, 0, Math.PI*2); ctx.fill();
+            ctx.fillStyle = "white"; ctx.beginPath(); ctx.arc(bird.r + 2, -7, 1, 0, Math.PI*2); ctx.fill();
+
+            // Wing
+            let wingAng = (currentState === STATE.PLAYING || currentState === STATE.GET_READY) ? Math.sin(skyTime * 20) * 0.8 : 0;
+            if (bird.velocity > 400) wingAng = -0.5; 
+            ctx.save(); ctx.translate(-bird.r*0.2, 4); ctx.rotate(wingAng);
+            let wingGrad = ctx.createLinearGradient(0, -8, 0, 8);
+            wingGrad.addColorStop(0, "#ffffff"); wingGrad.addColorStop(1, "#cccccc");
+            ctx.fillStyle = wingGrad; ctx.beginPath(); ctx.ellipse(0, 0, 12, 8, 0, 0, Math.PI*2); ctx.fill();
+            ctx.strokeStyle = "rgba(0,0,0,0.3)"; ctx.lineWidth = 2; ctx.stroke(); ctx.restore(); ctx.restore();
+
+            // Glassmorphism UI
+            let cxUI = GAME_WIDTH / 2;
+            if (currentState === STATE.PLAYING || currentState === STATE.DYING) drawText(ctx, score.toString(), cxUI, 150, 80, "#ffffff", 8);
+
+            if (currentState === STATE.GET_READY) {
+                let pulse = 1 + Math.sin(skyTime * 5) * 0.05;
+                ctx.save(); ctx.translate(cxUI, 250); ctx.scale(pulse, pulse);
+                drawText(ctx, "FLAPPY 2.5D", 0, -80, 70, "#ffffff", 10); drawText(ctx, "PREMIUM", 0, -20, 35, "#ffd700", 6); ctx.restore();
+                drawGlassPanel(ctx, cxUI - 150, 400, 300, 180);
+                drawText(ctx, "GET READY", cxUI, 460, 45, "#ffd700", 6);
+                ctx.globalAlpha = Math.max(0, 0.5 + Math.sin(skyTime * 5)*0.5);
+                drawText(ctx, "TAP TO FLAP", cxUI, 530, 25, "#ffffff", 4); ctx.globalAlpha = 1;
+            }
+
+            if (currentState === STATE.GAME_OVER) {
+                let ease = Math.min(1, (performance.now() - gameOverTime) / 500); ease = 1 - Math.pow(1 - ease, 3);
+                let pY = 300 - (1 - ease) * 100; ctx.globalAlpha = ease;
+
+                drawGlassPanel(ctx, cxUI - 180, pY, 360, 280);
+                drawText(ctx, "GAME OVER", cxUI, pY - 50, 60, "#ff5555", 8);
+                
+                drawText(ctx, "SCORE", cxUI + 80, pY + 40, 24, "#ffffff", 4); drawText(ctx, score.toString(), cxUI + 80, pY + 90, 60, "#ffffff", 8);
+                drawText(ctx, "BEST", cxUI + 80, pY + 160, 24, "#ffffff", 4); drawText(ctx, bestScore.toString(), cxUI + 80, pY + 210, 60, "#ffffff", 8);
+                drawText(ctx, "MEDAL", cxUI - 90, pY + 40, 24, "#ffffff", 4); drawMedal(ctx, cxUI - 90, pY + 130, 50, score);
+                
+                if (performance.now() - gameOverTime > 500) {
+                    ctx.globalAlpha = Math.max(0, 0.5 + Math.sin(skyTime * 5)*0.5);
+                    drawText(ctx, "TAP TO RESTART", cxUI, pY + 340, 30, "#ffffff", 5);
+                } ctx.globalAlpha = 1.0;
+            }
+        }
+
+        // ==============================================================
+        // 6. MAIN ENGINE LOOP & I/O
+        // ==============================================================
+        function loop(timestamp) {
+            if (!lastTime) lastTime = timestamp;
+            let dt = (timestamp - lastTime) / 1000; lastTime = timestamp;
+            if (dt > 0.05) dt = 0.05; // Prevent physics explosion
+            update(dt); render(); requestAnimationFrame(loop);
+        }
+
+        function handleInput(e) {
+            if (e && (e.type === 'touchstart' || e.type === 'mousedown')) { if (e.cancelable) e.preventDefault(); }
+            AudioSys.init(); const now = performance.now();
+            if (now - lastFlapTime < 80) return; // Debounce spam
+            lastFlapTime = now;
+
+            if (currentState === STATE.GET_READY || currentState === STATE.PLAYING) {
+                currentState = STATE.PLAYING; bird.velocity = FLAP_STRENGTH;
+                AudioSys.play('flap'); emit('flap', bird.x - bird.r, bird.y, 8);
+            } 
+            else if (currentState === STATE.GAME_OVER && now - gameOverTime > 500) resetGame();
+        }
+
+        window.addEventListener('mousedown', handleInput);
+        window.addEventListener('touchstart', handleInput, {passive: false});
+        window.addEventListener('keydown', (e) => { if (e.code === 'Space') { e.preventDefault(); handleInput(e); }});
+
+        function resize() {
+            let dpr = window.devicePixelRatio || 1;
+            canvas.width = window.innerWidth * dpr; canvas.height = window.innerHeight * dpr;
+            scale = window.innerHeight / GAME_HEIGHT; GAME_WIDTH = window.innerWidth / scale;
+            if (currentState === STATE.GET_READY && bird) bird.x = Math.max(150, Math.min(GAME_WIDTH * 0.3, 300));
+        }
+        window.addEventListener('resize', resize);
+        
+        // Boot Sequence
+        resize(); resetGame(); requestAnimationFrame(loop);
+    </script>
+</body>
+</html>
